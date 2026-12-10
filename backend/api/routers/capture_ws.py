@@ -52,7 +52,8 @@ from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from api.dependencies import require_ws_access
+from api.dependencies import has_direct_desktop_authority, require_ws_access
+from services.asr_vocabulary import Vocabulary
 from services.dictation_cleanup import join_dictation_pieces, polish_dictation
 from services.text_polish import polish_text
 
@@ -120,13 +121,16 @@ def _final_polisher(websocket, language: str | None):
     English hint must not then strip Portuguese "um" or German "er"."""
     if isinstance(websocket, _PlatformWebSocket):
         return lambda text, lang=_SESSION_LANGUAGE: polish_text(text)
+    from services.asr_backend import saved_vocabulary
     from services.dictation_cleanup import _spoken_punctuation_enabled
 
     spoken = _spoken_punctuation_enabled()
+    vocabulary = saved_vocabulary() if has_direct_desktop_authority(websocket) else None
     return lambda text, lang=_SESSION_LANGUAGE: polish_dictation(
         text,
         language if lang is _SESSION_LANGUAGE else lang,
         spoken_punctuation=spoken,
+        vocabulary=vocabulary,
     )
 
 
@@ -317,6 +321,12 @@ async def ws_transcribe(websocket: WebSocket):
         return
 
     await websocket.accept()
+    from services.asr_backend import saved_vocabulary
+
+    vocabulary = (await asyncio.to_thread(saved_vocabulary)
+                  if not is_platform_stream and has_direct_desktop_authority(websocket)
+                  else Vocabulary())
+    qualifier = {"vocabulary": vocabulary} if vocabulary.terms else {}
     if is_platform_stream:
         await websocket.send_json({
             "type": "session.started",
@@ -512,7 +522,7 @@ async def ws_transcribe(websocket: WebSocket):
             try:
                 # Only the dictation socket carries the vocabulary hint, never the public stream API.
                 text = await _transcribe_buffer(
-                    audio_chunks[:], pcm_sr=pcm_sr, dictation=not is_platform_stream,
+                    audio_chunks[:], pcm_sr=pcm_sr, dictation=not is_platform_stream, **qualifier,
                 )
                 if text and text != partial_text:
                     partial_text = text
@@ -546,7 +556,7 @@ async def ws_transcribe(websocket: WebSocket):
         diagnostic_epoch = diagnostic_reports.observe_grant()
         try:
             result = await diagnostic_reports.await_owned(_transcribe_buffer_full(
-                audio_chunks, pcm_sr=pcm_sr, dictation=not is_platform_stream,
+                audio_chunks, pcm_sr=pcm_sr, dictation=not is_platform_stream, **qualifier,
             ), diagnostic_epoch)
             # Dictation v2: deterministic polish so the pasted final reads
             # like typed text (leading capital, terminal punctuation).
@@ -555,6 +565,7 @@ async def ws_transcribe(websocket: WebSocket):
             else:
                 result["text"] = await asyncio.to_thread(
                     polish_dictation, result.get("text", ""), result.get("language"),
+                    vocabulary=vocabulary,
                 )
             # Wave 2.1: optional local-LLM refinement of the final text.
             # HARD-BOUNDED (maybe_refine_async, ~4s OMNIVOICE_REFINE_TIMEOUT_S):
@@ -1233,6 +1244,7 @@ def _result_text(result: dict | None) -> str:
 
 async def _transcribe_buffer(
     chunks: list[bytes], *, pcm_sr: int | None = None, dictation: bool = False,
+    vocabulary: Vocabulary | None = None,
 ) -> str:
     """Transcribe the buffered audio so far and return the text.
 
@@ -1253,7 +1265,7 @@ async def _transcribe_buffer(
             hint = {}
             if dictation:
                 from api.routers.dictation import dictation_transcribe_kwargs
-                hint = dictation_transcribe_kwargs(backend)
+                hint = dictation_transcribe_kwargs(backend, vocabulary=vocabulary)
             result = backend.transcribe(tmp, word_timestamps=False, **hint)
             return _result_text(result)
 
@@ -1273,7 +1285,7 @@ async def _transcribe_buffer(
 
 async def _transcribe_buffer_full(
     chunks: list[bytes], *, pcm_sr: int | None = None, skip_sherpa: bool = False,
-    dictation: bool = False,
+    dictation: bool = False, vocabulary: Vocabulary | None = None,
 ) -> dict:
     """Transcribe the whole buffer and return text, segments and timing.
 
@@ -1296,7 +1308,7 @@ async def _transcribe_buffer_full(
             hint = {}
             if dictation:
                 from api.routers.dictation import dictation_transcribe_kwargs
-                hint = dictation_transcribe_kwargs(backend)
+                hint = dictation_transcribe_kwargs(backend, vocabulary=vocabulary)
             result = backend.transcribe(tmp, word_timestamps=False, **hint)
             elapsed = round(time.perf_counter() - t0, 2)
 
