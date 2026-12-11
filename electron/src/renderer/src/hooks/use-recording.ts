@@ -3,18 +3,22 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { throttle } from '@tanstack/react-pacer';
 import { toast } from 'sonner';
 import {
+  acquireSystemAudioStream,
   buildAudioInputConstraints,
   describeMicError,
+  describeSystemAudioError,
   extensionForMime,
   listAudioInputs,
   startInputLevelMonitor,
   startSupportedMediaRecorder,
+  supportsSystemAudioCapture,
+  type CaptureSource,
   type ChannelMode,
 } from '@/lib/audio/recorder';
 import { tr } from '@/lib/i18n-text';
 import { beginAppActivity } from '@/lib/app-activity';
 
-export type { ChannelMode } from '@/lib/audio/recorder';
+export type { CaptureSource, ChannelMode } from '@/lib/audio/recorder';
 
 /** Below this the blob is a click, not speech — MediaRecorder headers alone are a few hundred bytes. */
 const MIN_RECORDING_BYTES = 1000;
@@ -26,12 +30,15 @@ export interface UseRecording {
   isRecording: boolean;
   isStarting: boolean;
   seconds: number;
+  captureSource: CaptureSource;
+  setCaptureSource: (source: CaptureSource) => void;
+  systemAudioSupported: boolean;
   inputs: MediaDeviceInfo[];
   selectedInputId: string;
   setSelectedInputId: (id: string) => void;
   channelMode: ChannelMode;
   setChannelMode: (mode: ChannelMode) => void;
-  /** Microphone RMS level, 0..1. */
+  /** Audio input RMS level, 0..1. */
   level: number;
   start(): Promise<void>;
   stop(): void;
@@ -82,6 +89,8 @@ export function useRecording(
     return () => setRecordingBusy(false);
   }, [isRecording, isStarting, trackReference]);
   const [seconds, setSeconds] = useState(0);
+  const [captureSource, setCaptureSource] = useState<CaptureSource>('microphone');
+  const systemAudioSupported = useMemo(() => supportsSystemAudioCapture(), []);
   const [inputs, setInputs] = useState<MediaDeviceInfo[]>([]);
   const [selectedInputId, setSelectedInputId] = useState('');
   const [channelMode, setChannelMode] = useState<ChannelMode>('auto');
@@ -168,16 +177,21 @@ export function useRecording(
     startingRef.current = true;
     setIsStarting(true);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia(
-        buildAudioInputConstraints(selectedInputId, channelMode),
-      );
+      const stream =
+        captureSource === 'system'
+          ? await acquireSystemAudioStream()
+          : await navigator.mediaDevices.getUserMedia(
+              buildAudioInputConstraints(selectedInputId, channelMode),
+            );
       if (generation !== lifecycle.current) {
         stream.getTracks().forEach((track) => track.stop());
         return;
       }
       streamRef.current = stream;
-      // Labels are only populated once a stream has been granted.
-      void refreshInputs();
+      if (captureSource === 'microphone') {
+        // Labels are only populated once a stream has been granted.
+        void refreshInputs();
+      }
       stopLevelMonitor();
       try {
         stopLevelRef.current = startInputLevelMonitor(stream, publishLevel);
@@ -207,6 +221,15 @@ export function useRecording(
       }
       format = { mimeType: started.mimeType, extension: started.extension };
       recorderRef.current = started.recorder;
+      if (captureSource === 'system' && typeof stream.getAudioTracks === 'function') {
+        for (const track of stream.getAudioTracks()) {
+          track.onended = () => {
+            if (recorderRef.current === started.recorder && started.recorder.state !== 'inactive') {
+              started.recorder.stop();
+            }
+          };
+        }
+      }
       setSeconds(0);
       setIsRecording(true);
       const startedAt = Date.now();
@@ -227,13 +250,15 @@ export function useRecording(
       if (generation !== lifecycle.current) return;
       stopLevelMonitor();
       releaseStream();
-      const { key, params } = describeMicError(err);
+      const { key, params } =
+        captureSource === 'system' ? describeSystemAudioError(err) : describeMicError(err);
       toast.error(tr(key, params), { duration: 6000 });
     } finally {
       startingRef.current = false;
       if (generation === lifecycle.current) setIsStarting(false);
     }
   }, [
+    captureSource,
     selectedInputId,
     channelMode,
     refreshInputs,
@@ -262,6 +287,9 @@ export function useRecording(
     isRecording,
     isStarting,
     seconds,
+    captureSource,
+    setCaptureSource,
+    systemAudioSupported,
     inputs,
     selectedInputId,
     setSelectedInputId,
